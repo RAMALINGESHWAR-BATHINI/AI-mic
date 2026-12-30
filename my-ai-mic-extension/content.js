@@ -936,7 +936,7 @@
 
   document.getElementById("mam-vb-download").addEventListener("click", downloadZip);
 
-  const COLAB_URL = "https://colab.research.google.com/github/RamaAI/AI-mic/blob/main/colab/train_my_voice.ipynb";
+  const COLAB_URL = "https://colab.research.google.com/github/RAMALINGESHWAR-BATHINI/AI-mic/blob/main/colab/train_my_voice.ipynb";
 
   document.getElementById("mam-vb-train").addEventListener("click", () => {
     if (!voiceBank.clips.length) return;
