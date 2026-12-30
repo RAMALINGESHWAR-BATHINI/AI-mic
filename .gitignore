@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.env
+.venv
+venv/
+*.log
+.DS_Store
+Thumbs.db
+*.onnx
+*.onnx.json
+voices/
+dist/
+build/
+*.egg-info

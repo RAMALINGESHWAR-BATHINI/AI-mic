@@ -1,0 +1,973 @@
+(() => {
+  if (document.getElementById("my-ai-mic-bar")) return;
+
+  const DEBOUNCE_MS = 300;
+  let debounceTimer = null;
+  let preloadedText = "";
+  let preloadedBytes = null;
+  let currentLang = "en";
+  let currentRate = 1;
+  let micEnabled = true;
+  let isMuted = false;
+  let speaking = false; // our own audio is playing into the call right now
+  let lastDetectedLang = "en"; // for AUTO mode: language we last heard/spoke
+  const AUTO_CYCLE = ["en", "te", "hi", "ta"];
+  let autoIndex = 0;
+
+  // Effective language for TTS/floor phrases/AI. In AUTO mode we use the
+  // language last detected from heard speech (or spoken floor phrases).
+  function activeLang() {
+    return currentLang === "auto" ? lastDetectedLang : currentLang;
+  }
+
+  // Detect language from the script of the text (bilingual AUTO support).
+  function detectLang(text) {
+    if (/[\u0C00-\u0C7F]/.test(text)) return "te";
+    if (/[\u0900-\u097F]/.test(text)) return "hi";
+    if (/[\u0B80-\u0BFF]/.test(text)) return "ta";
+    return "en";
+  }
+
+  function pushRate(rate) {
+    window.postMessage({ type: "MY_AI_MIC_RATE", rate }, "*");
+  }
+
+  // Load popup-saved settings; react to live changes.
+  try {
+    chrome.storage.sync.get({ micEnabled: true, lang: "auto", rate: 1.3 }, (cfg) => {
+      currentLang = cfg.lang;
+      currentRate = cfg.rate;
+      micEnabled = cfg.micEnabled;
+      if (langSelect) langSelect.value = cfg.lang;
+      pushRate(cfg.rate);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "sync") return;
+      if (changes.lang) { currentLang = changes.lang.newValue; warmFloorPhrases(); }
+      if (changes.rate) { currentRate = changes.rate.newValue; pushRate(currentRate); }
+      if (changes.micEnabled) micEnabled = changes.micEnabled.newValue;
+    });
+  } catch (_) {}
+
+  const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+
+  const bar = document.createElement("div");
+  bar.id = "my-ai-mic-bar";
+  bar.innerHTML = `
+    <div class="mam-header">
+      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+      <div class="mam-top-controls">
+        <select id="mam-lang" title="Voice Language">
+          <option value="auto">AUTO (bilingual)</option>
+          <option value="en">English (EN)</option>
+          <option value="te">తెలుగు (TE)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="ta">தமிழ் (TA)</option>
+        </select>
+        <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
+        <button id="mam-collapse" title="Minimize bar">—</button>
+      </div>
+    </div>
+
+    <div class="mam-input-row">
+      <input id="mam-input" type="text" placeholder="Type here... pre-renders automatically as you type (Enter to speak)" autocomplete="off" />
+      <button id="mam-speak" class="mam-btn-primary">SPEAK</button>
+    </div>
+
+    <div class="mam-floor-row">
+      <button class="mam-floor" data-key="typing">Alt+1: Typing...</button>
+      <button class="mam-floor mam-floor-ai" data-key="listen" id="mam-listen-btn">Alt+2: Listen & AI Answer</button>
+      <button class="mam-floor" data-key="yes">Alt+3: Yes</button>
+      <button class="mam-floor" data-key="no">Alt+4: No</button>
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">Heard:</span> <span id="mam-heard"></span>
+      </div>
+      <textarea id="mam-answer-text" rows="2" placeholder="AI answer will appear here — edit it before speaking..."></textarea>
+      <div class="mam-answer-actions">
+        <button id="mam-answer-retry" class="mam-btn-secondary" title="Ask the AI again">RETRY AI</button>
+        <button id="mam-answer-speak" class="mam-btn-primary">▶ SPEAK THIS</button>
+      </div>
+    </div>
+
+    <div class="mam-chips-row">
+      <span class="mam-label">Quick Chips:</span>
+      <button class="mam-chip">Sounds good to me.</button>
+      <button class="mam-chip">Can you repeat that?</button>
+      <button class="mam-chip">Give me a moment to reply.</button>
+    </div>
+  `;
+  document.body.appendChild(bar);
+
+  // Drag by header; position is NOT persisted, so the bar always reopens at its default spot.
+  const headerEl = bar.querySelector(".mam-header");
+  headerEl.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button, select, input")) return;
+    const rect = bar.getBoundingClientRect();
+    const offX = e.clientX - rect.left;
+    const offY = e.clientY - rect.top;
+    bar.style.bottom = "auto";
+    bar.style.transform = "none";
+
+    function onMove(ev) {
+      const w = bar.offsetWidth, h = bar.offsetHeight;
+      const left = Math.min(Math.max(4, ev.clientX - offX), window.innerWidth - w - 4);
+      const top = Math.min(Math.max(4, ev.clientY - offY), window.innerHeight - h - 4);
+      bar.style.left = left + "px";
+      bar.style.top = top + "px";
+    }
+    function onUp() {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", cancelDrag);
+      // Position is intentionally not persisted: the bar always reopens at its
+      // default spot on every meeting page load.
+    }
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", cancelDrag);
+    e.preventDefault();
+
+    function cancelDrag() {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", cancelDrag);
+    }
+  });
+
+  const statusEl = document.getElementById("mam-status");
+  const inputEl = document.getElementById("mam-input");
+  const speakBtn = document.getElementById("mam-speak");
+  const muteBtn = document.getElementById("mam-mute");
+  const langSelect = document.getElementById("mam-lang");
+
+  function setStatus(text, stateClass) {
+    statusEl.textContent = text;
+    statusEl.className = `mam-status ${stateClass}`;
+  }
+
+  function warmFloorPhrases() {
+    const langs = currentLang === "auto" ? AUTO_CYCLE : [currentLang];
+    Object.values(FLOOR_PHRASES).forEach((map) => {
+      langs.forEach((lg) => synthesizeToArrayBuffer(map[lg], lg).catch(() => {}));
+    });
+  }
+  warmFloorPhrases();
+
+  langSelect.addEventListener("change", (e) => {
+    currentLang = e.target.value;
+    preloadedText = "";
+    preloadedBytes = null;
+    warmFloorPhrases();
+  });
+  pushRate(currentRate);
+
+  inputEl.addEventListener("input", () => {
+    const text = inputEl.value.trim();
+    clearTimeout(debounceTimer);
+    if (!text) {
+      setStatus("● VIRTUAL MIC READY (48 kHz)", "ready");
+      return;
+    }
+    setStatus("● PRE-RENDERING IN RAM...", "rendering");
+    debounceTimer = setTimeout(async () => {
+      try {
+        const buf = await synthesizeToArrayBuffer(text, currentLang);
+        if (inputEl.value.trim() === text && buf) {
+          preloadedText = text;
+          preloadedBytes = buf;
+          setStatus("● BUFFERED & READY (0ms FIRE)", "buffered");
+        }
+      } catch (err) {
+        setStatus("● RENDER ERROR", "error");
+      }
+    }, DEBOUNCE_MS);
+  });
+
+  async function speakText(text, interrupt = true) {
+    const clean = text.trim();
+    if (!clean || isMuted || !micEnabled) return;
+
+    // AUTO mode: floor phrases / chips we typed are in the chosen language;
+    // remember it so the next AI answer and TTS match it.
+    if (currentLang === "auto") {
+      lastDetectedLang = detectLang(clean);
+    }
+
+    let buf = null;
+    if (clean === preloadedText && preloadedBytes) {
+      buf = preloadedBytes;
+      preloadedText = "";
+      preloadedBytes = null;
+    } else {
+      setStatus("● SYNTHESIZING...", "rendering");
+      try {
+        buf = await synthesizeToArrayBuffer(clean, activeLang());
+      } catch (err) {
+        setStatus("● RENDER ERROR", "error");
+        return;
+      }
+    }
+
+    if (buf) {
+      setStatus("● SPEAKING INTO CALL...", "speaking");
+      speaking = true;
+      // Stop the recognizer while WE talk — otherwise it hears our own
+      // spoken options through the speakers and re-answers them.
+      stopListening();
+      window.postMessage(
+        { type: "MY_AI_MIC_PLAY_AUDIO", audio: buf, interrupt },
+        "*"
+      );
+    }
+  }
+
+  function speakFromInput() {
+    const text = inputEl.value;
+    inputEl.value = "";
+    speakText(text, false);
+  }
+
+  speakBtn.addEventListener("click", speakFromInput);
+
+  inputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      speakFromInput();
+    }
+  });
+
+  bar.querySelectorAll(".mam-floor").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.dataset.key === "listen") { startListenFlow(); return; }
+      const lg = activeLang();
+      speakText(FLOOR_PHRASES[btn.dataset.key][lg], true);
+    });
+  });
+
+  // --- Listen & AI Answer flow ---
+  const answerPanel = document.getElementById("mam-answer-panel");
+  const answerText = document.getElementById("mam-answer-text");
+  const answerTitle = document.getElementById("mam-answer-title");
+  const answerSpeak = document.getElementById("mam-answer-speak");
+  const answerRetry = document.getElementById("mam-answer-retry");
+  const answerClose = document.getElementById("mam-answer-close");
+  const heardRow = document.getElementById("mam-heard-row");
+  const heardEl = document.getElementById("mam-heard");
+  const listenBtn = document.getElementById("mam-listen-btn");
+  let lastHeard = "";
+  let recognition = null;
+  let answering = false;
+
+  function askAI(question) {
+    answering = true;
+    answerText.value = "";
+    answerText.placeholder = "AI is thinking...";
+    answerTitle.textContent = "AI THINKING...";
+    setStatus("● ASKING AI...", "rendering");
+    chrome.runtime.sendMessage(
+      { type: "MAM_AI_ANSWER", text: question, lang: currentLang === "auto" ? "auto" : currentLang },
+      (res) => {
+        answering = false;
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          answerText.placeholder = "AI failed — type your reply here, or RETRY.";
+          answerTitle.textContent = "AI ANSWER (edit & speak)";
+          setStatus("● AI ERROR", "error");
+          return;
+        }
+        answerText.value = res.answer;
+        answerTitle.textContent = "AI ANSWER (edit & speak)";
+        answerText.focus();
+        answerText.select();
+        setStatus("● ANSWER READY — EDIT & CLICK SPEAK", "buffered");
+        synthesizeToArrayBuffer(res.answer, activeLang()).catch(() => {});
+      }
+    );
+  }
+
+  function startListenFlow() {
+    if (recognition || speaking) return; // don't listen while we're talking
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      heardRow.hidden = false;
+      heardEl.textContent = "Speech recognition not supported in this browser.";
+      return;
+    }
+    recognition = new SR();
+    const lg = activeLang();
+    recognition.lang = { en: "en-US", te: "te-IN", hi: "hi-IN", ta: "ta-IN" }[lg] || "en-US";
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.continuous = false;
+    heardRow.hidden = false;
+    heardEl.textContent = "Listening...";
+    listenBtn.textContent = "LISTENING...";
+    listenBtn.classList.add("mam-listening");
+    setStatus("● LISTENING TO THE CALL...", "listening");
+    let finalText = "";
+
+    recognition.onresult = (e) => {
+      let interim = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) finalText += e.results[i][0].transcript;
+        else interim += e.results[i][0].transcript;
+      }
+      heardEl.textContent = finalText + interim;
+    };
+    recognition.onerror = (e) => {
+      if (e.error !== "aborted") {
+        heardEl.textContent = "Mic error: " + e.error + " — check your real microphone / speaker audio.";
+      }
+    };
+    recognition.onend = () => {
+      recognition = null;
+      listenBtn.textContent = "Alt+2: Listen & AI Answer";
+      listenBtn.classList.remove("mam-listening");
+      const heard = (lastHeard = finalText.trim());
+      if (!heard) return;
+      // AUTO mode: detect the heard language, use it for the AI answer + TTS.
+      if (currentLang === "auto") lastDetectedLang = detectLang(heard);
+      answerPanel.hidden = false;
+      askAI(heard);
+    };
+    try { recognition.start(); } catch (_) { recognition = null; }
+  }
+
+  function stopListening() {
+    if (recognition) {
+      try { recognition.stop(); } catch (_) {}
+    }
+  }
+
+  answerRetry.addEventListener("click", () => {
+    const q = lastHeard || answerText.value.trim();
+    if (q) { answerPanel.hidden = false; askAI(q); }
+  });
+
+  answerSpeak.addEventListener("click", () => {
+    const text = answerText.value.trim();
+    if (!text) return;
+    answerPanel.hidden = true;
+    speakText(text, true);
+  });
+
+  answerClose.addEventListener("click", () => {
+    answerPanel.hidden = true;
+  });
+
+  answerText.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      answerSpeak.click();
+    }
+  });
+
+
+  bar.querySelectorAll(".mam-chip").forEach((chip) => {
+    chip.addEventListener("click", () => speakText(chip.textContent, false));
+  });
+
+  function toggleMute() {
+    isMuted = !isMuted;
+    window.postMessage({ type: "MY_AI_MIC_MUTE", muted: isMuted }, "*");
+    if (isMuted) {
+      muteBtn.textContent = "UNMUTE";
+      muteBtn.classList.add("active");
+      setStatus("● MIC MUTED", "error");
+    } else {
+      muteBtn.textContent = "MUTE (Esc)";
+      muteBtn.classList.remove("active");
+      setStatus("● VIRTUAL MIC READY (48 kHz)", "ready");
+    }
+  }
+  muteBtn.addEventListener("click", toggleMute);
+
+  document.getElementById("mam-collapse").addEventListener("click", () => {
+    bar.classList.toggle("mam-collapsed");
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.altKey && ["1", "2", "3", "4"].includes(e.key)) {
+      e.preventDefault();
+      if (e.key === "2") { startListenFlow(); return; }
+      const map = { "1": "typing", "3": "yes", "4": "no" };
+      const lg = activeLang();
+      speakText(FLOOR_PHRASES[map[e.key]][lg], true);
+    } else if (e.key === "Escape") {
+      stopListening();
+      window.postMessage({ type: "MY_AI_MIC_STOP" }, "*");
+      setStatus("● STOPPED", "error");
+    }
+  });
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window || !event.data) return;
+    if (event.data.type === "MY_AI_MIC_DONE" && !isMuted) {
+      speaking = false;
+      setStatus("● VIRTUAL MIC READY (48 kHz)", "ready");
+    } else if (event.data.type === "MY_AI_MIC_ERROR") {
+      speaking = false;
+      setStatus("● PLAYBACK ERROR", "error");
+    }
+  });
+
+  // ======================================================================
+  // VOICE BANK — train your own voice for free on Google Colab, then speak
+  // with it locally via the Piper CPU server on 127.0.0.1:5000.
+  // ======================================================================
+
+  const VOICE_BANK_PROMPTS = [
+    "The quick brown fox jumps over the lazy dog.",
+    "I wanted to call you last night, but I fell asleep early.",
+    "Weather like this makes me want to stay indoors all day.",
+    "Could you please repeat that one more time?",
+    "This is my real voice, recorded one sentence at a time.",
+    "ఈ రోజు వాతావరణం చాలా బాగుంది.",
+    "నేను మీతో మాట్లాడటానికి ఎప్పుడూ సంతోషంగా ఉంటాను.",
+    "आज का मौसम बहुत अच्छा है।",
+    "मुझे आपसे बात करके हमेशा खुशी होती है।",
+    "இன்று வானிலை மிகவும் அழகாக உள்ளது.",
+  ];
+
+  const voiceBank = {
+    clips: [], // { transcript, bytes: Uint8Array (22050 Hz mono 16-bit WAV) }
+    recording: false,
+    mediaRecorder: null,
+    recordStream: null,
+    recordChunks: [],
+    currentPromptIndex: 0,
+    voiceName: null, // selected trained voice from local server
+    serverUp: false,
+  };
+
+  let selectedVoice = "default";
+  try { selectedVoice = localStorage.getItem("mamVoice") || "default"; } catch (_) {}
+
+  const voiceServer = {
+    async listVoices() {
+      return new Promise((resolve) => {
+        try {
+          chrome.runtime.sendMessage({ type: "MAM_LOCAL_VOICES" }, (res) => {
+            if (chrome.runtime.lastError || !res || !res.ok) return resolve([]);
+            resolve(res.voices || []);
+          });
+        } catch (_) { resolve([]); }
+      });
+    },
+  };
+
+  function refreshVoiceStatus() {
+    const el = document.getElementById("mam-voice-status");
+    if (!el) return;
+    if (selectedVoice !== "default") {
+      el.textContent = voiceBank.serverUp
+        ? `● CUSTOM VOICE: ${selectedVoice} (local server up)`
+        : `● CUSTOM VOICE: ${selectedVoice} — server down, using free TTS`;
+      el.className = "mam-voice-status " + (voiceBank.serverUp ? "ok" : "warn");
+    } else {
+      el.textContent = "● FREE BUILT-IN VOICE (Google TTS)";
+      el.className = "mam-voice-status ok";
+    }
+  }
+
+  async function refreshVoiceList() {
+    const sel = document.getElementById("mam-voice-select");
+    if (!sel) return;
+    const voices = await voiceServer.listVoices();
+    voiceBank.serverUp = voices.length > 0;
+    sel.innerHTML = "";
+    const def = document.createElement("option");
+    def.value = "default";
+    def.textContent = "Free built-in voice (Google TTS)";
+    sel.appendChild(def);
+    voices.forEach((v) => {
+      const name = typeof v === "string" ? v : v.name || String(v);
+      const opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name + " (trained)";
+      sel.appendChild(opt);
+    });
+    sel.value = [...sel.options].some((o) => o.value === selectedVoice)
+      ? selectedVoice
+      : "default";
+    if (sel.value === "default") selectedVoice = "default";
+    refreshVoiceStatus();
+  }
+
+  function setSelectedVoice(name) {
+    selectedVoice = name;
+    try { localStorage.setItem("mamVoice", name); } catch (_) {}
+    refreshVoiceStatus();
+  }
+
+  // Route every TTS call through the custom voice when one is selected.
+  const baseSynthesize = synthesizeToArrayBuffer;
+  synthesizeToArrayBuffer = function (text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const isCustom = selectedVoice !== "default";
+    const key = `${isCustom ? "v:" + selectedVoice : "g:" + lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      const msgType = isCustom ? "MAM_LOCAL_TTS" : "MAM_TTS_FETCH";
+      chrome.runtime.sendMessage(
+        {
+          type: isCustom ? "MAM_LOCAL_TTS" : "MAM_TTS_FETCH",
+          text: clean,
+          lang,
+          rate: currentRate,
+          voice: isCustom ? selectedVoice : undefined,
+        },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+      void msgType;
+    });
+  };
+
+  // ---------- WAV utilities: resample to 22050 Hz mono 16-bit ----------
+
+  function encodeWav16(pcmFloat32, sampleRate) {
+    const n = pcmFloat32.length;
+    const buf = new ArrayBuffer(44 + n * 2);
+    const view = new DataView(buf);
+    const wstr = (off, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    };
+    wstr(0, "RIFF");
+    view.setUint32(4, 36 + n * 2, true);
+    wstr(8, "WAVE");
+    wstr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true); // byte rate
+    view.setUint16(32, 2, true); // block align
+    view.setUint16(34, 16, true); // bits
+    wstr(36, "data");
+    view.setUint32(40, n * 2, true);
+    let off = 44;
+    for (let i = 0; i < n; i++) {
+      let s = Math.max(-1, Math.min(1, pcmFloat32[i]));
+      view.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      off += 2;
+    }
+    return new Uint8Array(buf);
+  }
+
+  async function resampleTo22050(blob) {
+    const rawCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const decoded = await rawCtx.decodeAudioData(await blob.arrayBuffer());
+    const srcRate = decoded.sampleRate;
+    const srcCh = decoded.numberOfChannels;
+    const targetLen = Math.ceil(decoded.length * 22050 / srcRate);
+    const off = new OfflineAudioContext(
+      1, targetLen, 22050
+    );
+    const srcNode = off.createBufferSource();
+    // Downmix everything to mono first.
+    const mono = new Float32Array(decoded.length);
+    for (let c = 0; c < srcCh; c++) {
+      const d = decoded.getChannelData(c);
+      for (let i = 0; i < decoded.length; i++) mono[i] += d[i] / srcCh;
+    }
+    const monoBuf = off.createBuffer(1, decoded.length, srcRate);
+    monoBuf.copyToChannel(mono, 0);
+    srcNode.buffer = monoBuf;
+    srcNode.connect(off.destination);
+    srcNode.start(0);
+    const rendered = await off.startRendering();
+    rawCtx.close();
+    return rendered.getChannelData(0);
+  }
+
+  // ---------- Pure-JS ZIP writer (store, no compression, no CDN) ----------
+
+  function crc32(bytes) {
+    let c;
+    const table = crc32._t || (crc32._t = (() => {
+      const t = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        t[n] = c >>> 0;
+      }
+      return t;
+    })());
+    c = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  function buildZip(files) {
+    // files: [{ name, bytes: Uint8Array }]
+    const enc = new TextEncoder();
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    files.forEach((f) => {
+      const nameBytes = enc.encode(f.name);
+      const crc = crc32(f.bytes);
+      const local = new Uint8Array(30 + nameBytes.length);
+      const lv = new DataView(local.buffer);
+      lv.setUint32(0, 0x04034b50, true);
+      lv.setUint16(4, 20, true);      // version needed
+      lv.setUint16(6, 0, true);       // flags
+      lv.setUint16(8, 0, true);       // method: store
+      lv.setUint16(10, 0, true); lv.setUint16(12, 0, true); // time/date
+      lv.setUint32(14, crc, true);
+      lv.setUint32(18, f.bytes.length, true);
+      lv.setUint32(22, f.bytes.length, true);
+      lv.setUint16(26, nameBytes.length, true);
+      lv.setUint16(28, 0, true);
+      local.set(nameBytes, 30);
+      chunks.push(local, f.bytes);
+
+      const cen = new Uint8Array(46 + nameBytes.length);
+      const cv = new DataView(cen.buffer);
+      cv.setUint32(0, 0x02014b50, true);
+      cv.setUint16(4, 20, true); cv.setUint16(6, 20, true);
+      cv.setUint16(8, 0, true); cv.setUint16(10, 0, true);
+      cv.setUint16(12, 0, true); cv.setUint16(14, 0, true);
+      cv.setUint32(16, crc, true);
+      cv.setUint32(20, f.bytes.length, true);
+      cv.setUint32(24, f.bytes.length, true);
+      cv.setUint16(28, nameBytes.length, true);
+      cv.setUint32(42, offset, true);
+      cen.set(nameBytes, 46);
+      central.push(cen);
+      offset += local.length + f.bytes.length;
+    });
+    let centralSize = 0;
+    central.forEach((c) => (centralSize += c.length));
+    const end = new Uint8Array(22);
+    const ev = new DataView(end.buffer);
+    ev.setUint32(0, 0x06054b50, true);
+    ev.setUint16(8, files.length, true);
+    ev.setUint16(10, files.length, true);
+    ev.setUint32(12, centralSize, true);
+    ev.setUint32(16, offset, true);
+    const total = offset + centralSize + 22;
+    const out = new Uint8Array(total);
+    let pos = 0;
+    chunks.forEach((c) => { out.set(c, pos); pos += c.length; });
+    central.forEach((c) => { out.set(c, pos); pos += c.length; });
+    out.set(end, pos);
+    return out;
+  }
+
+  function downloadZip() {
+    if (!voiceBank.clips.length) return;
+    const files = voiceBank.clips.map((clip, i) => ({
+      name: `wavs/clip${String(i + 1).padStart(3, "0")}.wav`,
+      bytes: clip.bytes,
+    }));
+    const csv = voiceBank.clips
+      .map((clip, i) => `wavs/clip${String(i + 1).padStart(3, "0")}.wav|${clip.transcript.replace(/\|/g, " ").trim()}`)
+      .join("\n");
+    files.push({ name: "metadata.csv", bytes: new TextEncoder().encode(csv) });
+    const zipBytes = buildZip(files);
+    const blob = new Blob([zipBytes], { type: "application/zip" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "my_dataset.zip";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    refreshClipList();
+  }
+
+  // ---------- Guided live recorder ----------
+
+  async function startRecordingClip(transcript) {
+    if (voiceBank.recording) return;
+    const status = document.getElementById("mam-vb-status");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      voiceBank.recordStream = stream;
+      voiceBank.recordChunks = [];
+      voiceBank.mediaRecorder = new MediaRecorder(stream);
+      voiceBank.mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size) voiceBank.recordChunks.push(e.data);
+      };
+      voiceBank.mediaRecorder.onstop = async () => {
+        const blob = new Blob(voiceBank.recordChunks, { type: "audio/webm" });
+        voiceBank.recordStream.getTracks().forEach((t) => t.stop());
+        voiceBank.recording = false;
+        try {
+          const pcm = await resampleTo22050(blob);
+          voiceBank.clips.push({ transcript, bytes: encodeWav16(pcm, 22050) });
+          refreshClipList();
+          if (status) status.textContent = `Clip ${voiceBank.clips.length} saved.`;
+        } catch (err) {
+          if (status) status.textContent = "Clip failed: " + err.message;
+        }
+        updateVbButtons();
+      };
+      voiceBank.mediaRecorder.start();
+      voiceBank.recording = true;
+      if (status) status.textContent = "● RECORDING — read the prompt aloud now.";
+      updateVbButtons();
+    } catch (err) {
+      voiceBank.recording = false;
+      if (status) status.textContent = "Mic permission denied: " + err.message;
+      updateVbButtons();
+    }
+  }
+
+  function stopRecordingClip() {
+    if (!voiceBank.recording || !voiceBank.mediaRecorder) return;
+    voiceBank.mediaRecorder.stop();
+  }
+
+  function updateVbButtons() {
+    const rec = document.getElementById("mam-vb-record");
+    const stop = document.getElementById("mam-vb-stop");
+    const dl = document.getElementById("mam-vb-download");
+    const clear = document.getElementById("mam-vb-clear");
+    const train = document.getElementById("mam-vb-train");
+    if (rec) rec.disabled = voiceBank.recording;
+    if (stop) stop.disabled = !voiceBank.recording;
+    if (dl) dl.disabled = !voiceBank.clips.length;
+    if (clear) clear.disabled = !voiceBank.clips.length;
+    if (train) train.disabled = !voiceBank.clips.length;
+  }
+
+  function refreshClipList() {
+    const list = document.getElementById("mam-vb-clips");
+    if (!list) return;
+    list.innerHTML = "";
+    voiceBank.clips.forEach((clip, i) => {
+      const row = document.createElement("div");
+      row.className = "mam-vb-clip-row";
+      const num = document.createElement("span");
+      num.className = "mam-vb-clip-num";
+      num.textContent = `#${i + 1}`;
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = clip.transcript;
+      inp.addEventListener("change", () => {
+        clip.transcript = inp.value.trim() || clip.transcript;
+      });
+      const del = document.createElement("button");
+      del.textContent = "×";
+      del.title = "Remove clip";
+      del.addEventListener("click", () => {
+        voiceBank.clips.splice(i, 1);
+        refreshClipList();
+      });
+      row.append(num, inp, del);
+      list.appendChild(row);
+    });
+    const cnt = document.getElementById("mam-vb-count");
+    if (cnt) cnt.textContent = String(voiceBank.clips.length);
+    updateVbButtons();
+  }
+
+  // ---------- File upload with editable transcripts ----------
+
+  function wireUpload() {
+    const up = document.getElementById("mam-vb-upload");
+    if (!up) return;
+    up.addEventListener("change", async () => {
+      const files = [...up.files];
+      up.value = "";
+      const status = document.getElementById("mam-vb-status");
+      for (const f of files) {
+        if (!/\.(wav|mp3|m4a|ogg|webm|flac)$/i.test(f.name)) continue;
+        try {
+          const pcm = await resampleTo22050(f);
+          voiceBank.clips.push({
+            transcript: f.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " "),
+            bytes: encodeWav16(pcm, 22050),
+          });
+        } catch (err) {
+          status.textContent = `Failed ${f.name}: ${err.message}`;
+        }
+      }
+      status.textContent = `Imported ${files.length} file(s) — edit the transcripts below.`;
+      refreshClipList();
+    });
+  }
+
+  // ---------- Drawer UI ----------
+
+  const vbDrawer = document.createElement("div");
+  vbDrawer.id = "mam-voice-bank";
+  vbDrawer.hidden = true;
+  vbDrawer.innerHTML = `
+    <div class="mam-vb-head">
+      <span class="mam-vb-title">VOICE BANK — train your own voice (free)</span>
+      <button id="mam-vb-close" title="Close">×</button>
+    </div>
+
+    <div class="mam-vb-section">
+      <div class="mam-vb-label">ACTIVE VOICE</div>
+      <div id="mam-vb-status" class="mam-voice-status ok">● READY — press RECORD</div>
+      <div class="mam-vb-row">
+        <select id="mam-voice-select"></select>
+        <button id="mam-vb-refresh" class="mam-btn-secondary" title="Re-scan local voice server">↻</button>
+      </div>
+      <div id="mam-voice-status" class="mam-voice-status ok">● FREE BUILT-IN VOICE (Google TTS)</div>
+      <div class="mam-vb-hint">Trained voices come from the local Piper server on
+      127.0.0.1:5000 — start it with <b>server/piper_local_server.py</b>.</div>
+    </div>
+
+    <div class="mam-vb-section">
+      <div class="mam-vb-label">1 · LIVE RECORDER — read each prompt aloud</div>
+      <div class="mam-vb-prompt" id="mam-vb-prompt">${VOICE_BANK_PROMPTS[0]}</div>
+      <div class="mam-vb-row">
+        <button id="mam-vb-record" class="mam-btn-primary">● RECORD</button>
+        <button id="mam-vb-stop" class="mam-btn-secondary" disabled>■ STOP</button>
+        <button id="mam-vb-next" class="mam-btn-secondary">NEXT PROMPT →</button>
+      </div>
+      <div class="mam-vb-hint">Aim for 10–20 clips (30+ is even better). More clips = closer to your real voice.</div>
+    </div>
+
+    <div class="mam-vb-section">
+      <div class="mam-vb-label">2 · OR UPLOAD EXISTING AUDIO (wav / mp3 / m4a / ogg)</div>
+      <input type="file" id="mam-vb-upload" multiple accept=".wav,.mp3,.m4a,.ogg,.webm,.flac,audio/*" />
+    </div>
+
+    <div class="mam-vb-section">
+      <div class="mam-vb-label">CLIPS (<span id="mam-vb-count">0</span>) — check the transcripts</div>
+      <div id="mam-vb-clips" class="mam-vb-clips"></div>
+      <div class="mam-vb-row">
+        <button id="mam-vb-clear" class="mam-btn-secondary" disabled>CLEAR ALL</button>
+        <button id="mam-vb-download" class="mam-btn-primary" disabled>⬇ DOWNLOAD TRAINING ZIP (my_dataset.zip)</button>
+      </div>
+    </div>
+
+    <div class="mam-vb-section">
+      <div class="mam-vb-label">3 · TRAIN ON GOOGLE COLAB (free T4 GPU)</div>
+      <div class="mam-vb-row">
+        <button id="mam-vb-train" class="mam-btn-primary" disabled>🚀 TRAIN MY VOICE ON COLAB</button>
+      </div>
+      <div class="mam-vb-hint">Records go through noise cancellation before training. Download your ZIP,
+      open Colab via the button above, upload it, click Train, then download your ONNX voice.</div>
+    </div>
+  `;
+  bar.appendChild(vbDrawer);
+
+  document.getElementById("mam-vb-close").addEventListener("click", () => {
+    vbDrawer.hidden = true;
+  });
+
+  document.getElementById("mam-vb-refresh").addEventListener("click", refreshVoiceList);
+
+  document.getElementById("mam-voice-select").addEventListener("change", (e) => {
+    setSelectedVoice(e.target.value);
+  });
+
+  document.getElementById("mam-vb-record").addEventListener("click", async () => {
+    const transcript = document.getElementById("mam-vb-prompt").textContent.trim();
+    try { await startRecordingClip(transcript); } catch (err) {
+      const status = document.getElementById("mam-vb-status");
+      if (status) status.textContent = "Record error: " + err.message;
+    }
+  });
+
+  document.getElementById("mam-vb-stop").addEventListener("click", stopRecordingClip);
+
+  document.getElementById("mam-vb-next").addEventListener("click", () => {
+    voiceBank.currentPromptIndex = (voiceBank.currentPromptIndex + 1) % VOICE_BANK_PROMPTS.length;
+    document.getElementById("mam-vb-prompt").textContent = VOICE_BANK_PROMPTS[voiceBank.currentPromptIndex];
+  });
+
+  document.getElementById("mam-vb-clear").addEventListener("click", () => {
+    voiceBank.clips = [];
+    refreshClipList();
+    document.getElementById("mam-vb-status").textContent = "Cleared all clips.";
+  });
+
+  document.getElementById("mam-vb-download").addEventListener("click", downloadZip);
+
+  const COLAB_URL = "https://colab.research.google.com/github/RamaAI/AI-mic/blob/main/colab/train_my_voice.ipynb";
+
+  document.getElementById("mam-vb-train").addEventListener("click", () => {
+    if (!voiceBank.clips.length) return;
+    const zipBytes = buildZip(
+      voiceBank.clips.map((clip, i) => ({
+        name: `wavs/clip${String(i + 1).padStart(3, "0")}.wav`,
+        bytes: clip.bytes,
+      }))
+    );
+    const blob = new Blob([zipBytes], { type: "application/zip" });
+    const url = URL.createObjectURL(blob);
+    chrome.storage.sync.set({ "mamTrainZipUrl": url }, () => {
+      window.open(COLAB_URL, "_blank");
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    });
+  });
+
+  wireUpload();
+
+  const vbBtn = document.createElement("button");
+  vbBtn.id = "mam-voicebank-btn";
+  vbBtn.className = "mam-btn-secondary mam-vb-toggle";
+  vbBtn.textContent = "🎙 VOICE BANK";
+  vbBtn.addEventListener("click", () => {
+    vbDrawer.hidden = !vbDrawer.hidden;
+    if (!vbDrawer.hidden) {
+      refreshVoiceList();
+      refreshClipList();
+    }
+  });
+  document.querySelector(".mam-chips-row").appendChild(vbBtn);
+
+  refreshVoiceList();
+})();
