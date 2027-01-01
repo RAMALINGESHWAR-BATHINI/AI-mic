@@ -42,3 +42,6 @@ desktop/build/
 
 # Colab notebooks output
 colab/*.ipynb_checkpoints/
+
+# Embedded git repo (duplicate)
+my-ai-mic-extension/github_repo/
