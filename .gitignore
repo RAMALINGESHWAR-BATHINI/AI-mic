@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+.venv/
+venv/
+env/
+
+# Node/Extension
+node_modules/
+*.log
+npm-debug.log*
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Built/dist
+dist/
+build/
+*.crx
+
+# Local config
+.env
+.env.local
+
+# Voices (large model files - user must add their own)
+server/voices/*.onnx
+server/voices/*.onnx.json
+
+# Desktop build artifacts
+desktop/dist/
+desktop/build/
+
+# Colab notebooks output
+colab/*.ipynb_checkpoints/

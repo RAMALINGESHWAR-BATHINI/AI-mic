@@ -1,0 +1,30 @@
+python - << 'PYEOF'
+import json
+path = r'C:\Users\ADMIN\.claude\projects\D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+best = None
+with open(path, encoding='utf-8') as f:
+    for line in f:
+        if 'DEBOUNCE_MS = 300' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        s = json.dumps(obj)
+        if 'old_string' in s or 'new_string' in s:
+            def walk(o):
+                global best
+                if isinstance(o, dict):
+                    for v in o.values(): walk(v)
+                elif isinstance(o, list):
+                    for v in o: walk(v)
+                elif isinstance(o, str) and 'DEBOUNCE_MS = 300' in o:
+                    best = o
+            walk(obj)
+if best:
+    with open(r'D:\Ramalingeshwar\AI-mic\.claude\recovered_top_block2.txt', 'w', encoding='utf-8') as out:
+        out.write(best)
+    print('Found block of length', len(best))
+else:
+    print('NOT FOUND')
+PYEOF

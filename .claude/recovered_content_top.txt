@@ -1,0 +1,30 @@
+python << 'EOF'
+import json, io
+path = r'C:/Users/ADMIN/.claude/projects/D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+best = None
+with io.open(path, encoding='utf-8') as f:
+    for line in f:
+        if 'DEBOUNCE_MS' not in line or 'activeLang' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        hits = []
+        def walk(o):
+            if isinstance(o, dict):
+                for v in o.values(): walk(v)
+            elif isinstance(o, list):
+                for v in o: walk(v)
+            elif isinstance(o, str) and 'DEBOUNCE_MS' in o and 'activeLang' in o and 'function' in o:
+                hits.append(o)
+        walk(obj)
+        for h in hits:
+            best = h
+if best:
+    with io.open(r'D:/Ramalingeshwar/AI-mic/.claude/recovered_content_top.txt', 'w', encoding='utf-8') as out:
+        out.write(best)
+    print(len(best))
+else:
+    print('NOT FOUND')
+EOF

@@ -1,0 +1,1632 @@
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.
+
+<system-reminder>
+<tools-used-before-summary>AskUserQuestion, Bash, Edit, Grep, Read, Write, mcp__ccd_directory__change_directory, mcp__ccd_turn__update_plan, mcp__ccd_turn__wrap_up</tools-used-before-summary>
+</system-reminder>
+Summary:
+1. Primary Request and Intent:
+   The user is building "My AI Mic" — an assistive AAC (augmentative/alternative communication) voice layer for non-speaking/speech-impaired people to talk in live calls. Project history:
+   - (Pre-compaction) A Python desktop version at D:\Ramalingeshwar\AI-mic (Tkinter floating AAC bar, SAPI TTS, priority mixer, VB-CABLE routing) — complete and verified.
+   - A Chrome/Edge MV3 extension version at D:\Ramalingeshwar\AI-mic\my-ai-mic-extension was built per the user's pasted spec; user asked for "single program without running commands — single click should run".
+   - Fixed extension loading (Chrome 136+ blocks `--load-extension`; rewrote the .bat to open chrome://extensions with Load-unpacked instructions).
+   - Built popup settings interface + overall UI/theme overhaul.
+   - Made the floating bar draggable with persisted position.
+   - Removed Alt+2 "Mistake/Retry" and replaced it with a Listen→AI answer→edit→Speak-approve flow; fixed voice speed (real playbackRate control since Google TTS ignores its rate param). This work is COMPLETE.
+   - **CURRENT/ACTIVE request** (latest user message): "ok it is listening but it is not giving asnwer the tool is failing. and make it bilingual option also it detects any languages automatically. and whenevr user is clicking ok the options ai is reading out that option i dont want it to do that. and increase voice speed" — i.e., (a) the AI answer fetch is failing (must fix reliability), (b) add a bilingual/AUTO option that automatically detects the spoken language instead of a fixed language, (c) the bar's own spoken option audio (Yes/No/Typing floor phrases and/or spoken answers) is being picked up/echoed — user does not want the AI/options reading out when clicking (likely: the speech recognizer hears the extension's own spoken output, and/or warmFloorPhrases auto-speaking behavior), (d) increase voice speed further.
+
+2. Key Technical Concepts:
+   - Chrome/Edge MV3 extension: content scripts in MAIN world (inject.js) vs isolated world (content.js), background service worker (background.js), popup (popup.html/popup.js)
+   - `getUserMedia` hijacking: wrapping `navigator.mediaDevices.getUserMedia` to hand calls a 48 kHz Web Audio `MediaStreamAudioDestinationNode` stream instead of the physical mic
+   - Message passing: `window.postMessage` between content.js (isolated world) and inject.js (MAIN world); `chrome.runtime.sendMessage` with async `sendResponse` (`return true`) between content.js and background.js
+   - ArrayBuffer sent as plain byte array (`Array.from(new Uint8Array(buf))`) across messa
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1	(() => {
+2	  if (document.getElementById("my-ai-mic-bar")) return;
+3	
+4	  const DEBOUNCE_MS = 300;
+5	  let debounceTimer = null;
+6	  let preloadedText = "";
+7	  let preloadedBytes = null;
+8	  let currentLang = "en";
+9	  let currentRate = 1;
+10	  let micEnabled = true;
+11	  let isMuted = false;
+12	
+13	  function pushRate(rate) {
+14	    window.postMessage({ type: "MY_AI_MIC_RATE", rate }, "*");
+15	  }
+16	
+17	  // Load popup-saved settings; react to live changes.
+18	  try {
+19	    chrome.storage.sync.get({ micEnabled: true, lang: "en", rate: 1.15 }, (cfg) => {
+20	      currentLang = cfg.lang;
+21	      currentRate = cfg.rate;
+22	      micEnabled = cfg.micEnabled;
+23	      if (langSelect) langSelect.value = cfg.lang;
+24	      pushRate(cfg.rate);
+25	    });
+26	    chrome.storage.onChanged.addListener((changes, area) => {
+27	      if (area !== "sync") return;
+28	      if (changes.lang) { currentLang = changes.lang.newValue; warmFloorPhrases(); }
+29	      if (changes.rate) { currentRate = changes.rate.newValue; pushRate(currentRate); }
+30	      if (changes.micEnabled) micEnabled = changes.micEnabled.newValue;
+31	    });
+32	  } catch (_) {}
+33	
+34	  const audioCache = new Map();
+35	
+36	  const FLOOR_PHRASES = {
+37	    typing: {
+38	      en: "Hold on, I am typing.",
+39	      te: "ఒక్క నిమిషం, నేను టైప్ చేస్తున్నాను.",
+40	      hi: "एक सेकंड, मैं टाइप कर रहा हूँ।",
+41	      ta: "ஒரு நிமிடம், நான் தட்டச்சு செய்கிறேன்.",
+42	    },
+43	    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+44	    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+45	  };
+46	
+47	  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+48	  function synthesizeToArrayBuffer(text, lang = currentLang) {
+49	    const clean = text.trim();
+50	    if (!clean) return Promise.resolve(null);
+51	    const key = `${lang}:${clean}`;
+52	    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+53	
+54	    return new Promise((resolve, reject) => {
+55	      chrome.runtime.sendMessage(
+56	        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+57	        (res) => {
+58	          if (chrome.runtime.lastError) {
+59	            reject(new Error(chrome.runtime.lastError.message));
+60	            return;
+61	          }
+62	          if (!res || !res.ok) {
+63	            reject(new Error(res ? res.error : "no response"));
+64	            return;
+65	          }
+66	          const buf = new Uint8Array(res.bytes).buffer;
+67	          audioCache.set(key, buf);
+68	          resolve(buf);
+69	        }
+70	      );
+71	    });
+72	  }
+73	
+74	  const bar = document.createElement("div");
+75	  bar.id = "my-ai-mic-bar";
+76	  bar.innerHTML = `
+77	    <div class="mam-header">
+78	      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+79	      <div class="mam-top-controls">
+80	        <select id="mam-lang" title="Voice Language">
+81	          <option value="en">English (EN)</option>
+82	          <option value="te">తెలుగు (T
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+(() => {
+  if (document.getElementById("my-ai-mic-bar")) return;
+
+  const DEBOUNCE_MS = 300;
+  let debounceTimer = null;
+  let preloadedText = "";
+  let preloadedBytes = null;
+  let currentLang = "en";
+  let currentRate = 1;
+  let micEnabled = true;
+  let isMuted = false;
+
+  function pushRate(rate) {
+    window.postMessage({ type: "MY_AI_MIC_RATE", rate }, "*");
+  }
+
+  // Load popup-saved settings; react to live changes.
+  try {
+    chrome.storage.sync.get({ micEnabled: true, lang: "en", rate: 1.15 }, (cfg) => {
+      currentLang = cfg.lang;
+      currentRate = cfg.rate;
+      micEnabled = cfg.micEnabled;
+      if (langSelect) langSelect.value = cfg.lang;
+      pushRate(cfg.rate);
+    });
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "sync") return;
+      if (changes.lang) { currentLang = changes.lang.newValue; warmFloorPhrases(); }
+      if (changes.rate) { currentRate = changes.rate.newValue; pushRate(currentRate); }
+      if (changes.micEnabled) micEnabled = changes.micEnabled.newValue;
+    });
+  } catch (_) {}
+
+  const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: {
+      en: "Hold on, I am typing.",
+      te: "ఒక్క నిమిషం, నేను టైప్ చేస్తున్నాను.",
+      hi: "एक सेकंड, मैं टाइप कर रहा हूँ।",
+      ta: "ஒரு நிமிடம், நான் தட்டச்சு செய்கிறேன்.",
+    },
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = currentLang) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+
+  const bar = document.createElement("div");
+  bar.id = "my-ai-mic-bar";
+  bar.innerHTML = `
+    <div class="mam-header">
+      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+      <div class="mam-top-controls">
+        <select id="mam-lang" title="Voice Language">
+          <option value="en">English (EN)</option>
+          <option value="te">తెలుగు (TE)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="ta">தமிழ் (TA)</option>
+        </select>
+        <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
+        <button id="mam-collapse" t
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  const DEBOUNCE_MS = 300;
+  let debounceTimer = null;
+  let preloadedText = "";
+  let preloadedBytes = null;
+  let currentLang = "en";
+  let currentRate = 1;
+  let micEnabled = true;
+  let isMuted = false;
+  let speaking = false; // our own audio is playing into the call right now
+  let lastDetectedLang = "en"; // for AUTO mode: language we last heard/spoke
+  const AUTO_CYCLE = ["en", "te", "hi", "ta"];
+  let autoIndex = 0;
+
+  // Effective language for TTS/floor phrases/AI. In AUTO mode we use the
+  // language last detected from heard speech (or spoken floor phrases).
+  function activeLang() {
+    return currentLang === "auto" ? lastDetectedLang : currentLang;
+  }
+
+  // Detect language from the script of the text (bilingual AUTO support).
+  function detectLang(text) {
+    if (/[\u0C00-\u0C7F]/.test(text)) return "te";
+    if (/[\u0900-\u097F]/.test(text)) return "hi";
+    if (/[\u0B80-\u0BFF]/.test(text)) return "ta";
+    return "en";
+  }
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+all is ok but the live recoder but is not like when i click on record should show some indication know like started or not. and i found some error 
+
+<pasted_content id="eaed">
+Keyboard shortcuts
+Developing extensions? Stay up to date on [What's New](https://developer.chrome.com/docs/extensions/whats-new?utm_source=ext_sidebar&hl=en-US) with Chrome Extension developer documentation.
+Discover more extensions and themes on the [Chrome Web Store](https://chromewebstore.google.com/category/extensions?utm_source=ext_sidebar&hl=en-US)
+Errors
+Uncaught (in promise) NotFoundError: Requested device not found
+Context
+https://meet.google.com/nko-jxod-edu?pli=1
+Stack Trace
+
+* content.js:781 (anonymous function)
+
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+18
+19
+20
+21
+22
+23
+24
+25
+26
+27
+28
+29
+30
+31
+32
+33
+34
+35
+36
+37
+38
+39
+40
+41
+42
+43
+44
+45
+46
+47
+48
+49
+50
+51
+52
+53
+54
+55
+56
+57
+58
+59
+60
+61
+62
+63
+64
+65
+66
+67
+68
+69
+70
+71
+72
+73
+74
+75
+76
+77
+78
+79
+80
+81
+82
+83
+84
+85
+86
+87
+88
+89
+90
+91
+92
+93
+94
+95
+96
+97
+98
+99
+100
+101
+102
+103
+104
+105
+106
+107
+108
+109
+110
+111
+112
+113
+114
+115
+116
+117
+118
+119
+120
+121
+122
+123
+124
+125
+126
+127
+128
+129
+130
+131
+132
+133
+134
+135
+136
+137
+138
+139
+140
+141
+142
+143
+144
+145
+146
+147
+148
+149
+150
+151
+152
+153
+154
+155
+156
+157
+158
+159
+160
+161
+162
+163
+164
+165
+166
+167
+168
+169
+170
+171
+172
+173
+174
+175
+176
+177
+178
+179
+180
+181
+182
+183
+184
+185
+186
+187
+188
+189
+190
+191
+192
+193
+194
+195
+196
+197
+198
+199
+200
+201
+202
+203
+204
+205
+206
+207
+208
+209
+210
+211
+212
+213
+214
+215
+216
+217
+218
+219
+220
+221
+222
+223
+224
+225
+226
+227
+228
+229
+230
+231
+232
+233
+234
+235
+236
+237
+238
+239
+240
+241
+242
+243
+244
+245
+246
+247
+248
+249
+250
+251
+252
+253
+254
+255
+256
+257
+258
+259
+260
+261
+262
+263
+264
+265
+266
+267
+268
+269
+270
+271
+272
+273
+274
+275
+276
+277
+278
+279
+280
+281
+282
+283
+284
+285
+286
+287
+288
+289
+290
+291
+292
+293
+294
+295
+296
+297
+298
+299
+300
+301
+302
+303
+304
+305
+306
+307
+308
+309
+310
+311
+312
+313
+314
+315
+316
+317
+318
+319
+320
+321
+322
+323
+324
+325
+326
+327
+328
+329
+330
+331
+332
+333
+334
+335
+336
+337
+338
+339
+340
+341
+342
+343
+344
+345
+346
+347
+348
+349
+350
+351
+352
+353
+354
+355
+356
+357
+358
+359
+360
+361
+362
+363
+364
+365
+366
+367
+368
+369
+370
+371
+372
+373
+374
+375
+376
+377
+378
+379
+380
+381
+382
+383
+384
+385
+386
+387
+388
+389
+390
+391
+392
+393
+394
+395
+396
+397
+398
+399
+400
+401
+402
+403
+404
+405
+406
+407
+408
+409
+410
+411
+412
+413
+414
+415
+416
+417
+418
+419
+420
+421
+422
+423
+424
+425
+426
+427
+428
+429
+430
+431
+432
+433
+434
+435
+436
+437
+438
+439
+440
+441
+442
+443
+444
+445
+446
+447
+448
+449
+450
+451
+452
+453
+454
+455
+456
+457
+458
+459
+460
+461
+462
+463
+464
+465
+466
+467
+468
+469
+470
+471
+472
+473
+474
+475
+476
+477
+478
+479
+480
+481
+482
+483
+484
+485
+486
+487
+488
+489
+490
+491
+492
+493
+494
+495
+496
+497
+498
+499
+500
+501
+502
+503
+504
+505
+506
+507
+508
+509
+510
+511
+512
+513
+514
+515
+516
+517
+518
+519
+520
+521
+522
+523
+524
+525
+526
+527
+528
+529
+530
+531
+532
+533
+534
+535
+536
+537
+538
+539
+540
+541
+542
+543
+544
+545
+546
+547
+548
+549
+550
+551
+552
+553
+554
+555
+556
+557
+558
+559
+560
+561
+562
+563
+564
+565
+566
+567
+568
+569
+570
+571
+572
+573
+574
+575
+576
+577
+578
+579
+580
+581
+582
+583
+584
+585
+586
+587
+588
+589
+590
+591
+592
+593
+594
+595
+596
+597
+598
+599
+600
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+
+  const bar = document.createElement("div");
+  bar.id = "my-ai-mic-bar";
+  bar.innerHTML = `
+    <div class="mam-header">
+      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+      <div class="mam-top-controls">
+        <select id="mam-lang" title="Voice Language">
+          <option value="auto">AUTO (bilingual)</option>
+          <option value="en">English (EN)</option>
+          <option value="te">తెలుగు (TE)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="ta">தமிழ் (TA)</option>
+        </select>
+        <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
+        <button id="mam-collapse" title="Minimize bar">—</button>
+        <button id="mam-close" title="Close bar">×</button>
+      </div>
+    </div>
+
+    <div class="mam-input-row">
+      <input id="mam-input" type="text" placeholder="Type here... pre-renders automatically as you type (Enter to speak)" autocomplete="off" />
+      <button id="mam-speak" class="mam-btn-primary">SPEAK</button>
+    </div>
+
+    <div class="mam-floor-row">
+      <button class="mam-floor" data-key="typing">Alt+1: Typing...</button>
+      <button class="mam-floor mam-floor-ai" data-key="listen" id="mam-listen-btn">Alt+2: Listen & AI Answer</button>
+      <button class="mam-floor" data-key="yes">Alt+3: Yes</button>
+      <button class="mam-floor" data-key="no">Alt+4: No</button>
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">Heard:</span> <span id="mam-heard"></span>
+      </di
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+<tool_use_error>String to replace not found in file.
+String: const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+
+  const bar = document.createElement("div");
+  bar.id = "my-ai-mic-bar";
+  bar.innerHTML = `
+    <div class="mam-header">
+      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+      <div class="mam-top-controls">
+        <select id="mam-lang" title="Voice Language">
+          <option value="auto">AUTO (bilingual)</option>
+          <option value="en">English (EN)</option>
+          <option value="te">తెలుగు (TE)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="ta">தமிழ் (TA)</option>
+        </select>
+        <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
+        <button id="mam-collapse" title="Minimize bar">—</button>
+        <button id="mam-close" title="Close bar">×</button>
+      </div>
+    </div>
+
+    <div class="mam-input-row">
+      <input id="mam-input" type="text" placeholder="Type here... pre-renders automatically as you type (Enter to speak)" autocomplete="off" />
+      <button id="mam-speak" class="mam-btn-primary">SPEAK</button>
+    </div>
+
+    <div class="mam-floor-row">
+      <button class="mam-floor" data-key="typing">Alt+1: Typing...</button>
+      <button class="mam-floor mam-floor-ai" data-key="listen" id="mam-listen-btn">Alt+2: Listen & AI Answer</button>
+      <button class="mam-floor" data-key="yes">Alt+3: Yes</button>
+      <button class="mam-floor" data-key="no">Alt+4: No</button>
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Error: String to replace not found in file.
+String: const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+
+  const bar = document.createElement("div");
+  bar.id = "my-ai-mic-bar";
+  bar.innerHTML = `
+    <div class="mam-header">
+      <span id="mam-status" class="mam-status ready">● VIRTUAL MIC READY (48 kHz)</span>
+      <div class="mam-top-controls">
+        <select id="mam-lang" title="Voice Language">
+          <option value="auto">AUTO (bilingual)</option>
+          <option value="en">English (EN)</option>
+          <option value="te">తెలుగు (TE)</option>
+          <option value="hi">हिन्दी (HI)</option>
+          <option value="ta">தமிழ் (TA)</option>
+        </select>
+        <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
+        <button id="mam-collapse" title="Minimize bar">—</button>
+        <button id="mam-close" title="Close bar">×</button>
+      </div>
+    </div>
+
+    <div class="mam-input-row">
+      <input id="mam-input" type="text" placeholder="Type here... pre-renders automatically as you type (Enter to speak)" autocomplete="off" />
+      <button id="mam-speak" class="mam-btn-primary">SPEAK</button>
+    </div>
+
+    <div class="mam-floor-row">
+      <button class="mam-floor" data-key="typing">Alt+1: Typing...</button>
+      <button class="mam-floor mam-floor-ai" data-key="listen" id="mam-listen-btn">Alt+2: Listen & AI Answer</button>
+      <button class="mam-floor" data-key="yes">Alt+3: Yes</button>
+      <button class="mam-floor" data-key="no">Alt+4: No</button>
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">H
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+} catch (_) {}
+
+  const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">Heard:</span> <span id="mam-heard"></span>
+      </div>
+      <textarea id="mam-answer-text" rows="2" placeholder="AI answer will appear here — edit it before speaking..."></textarea>
+      <div class="mam-answer-actions">
+        <button id="mam-answer-retry" class="mam-btn-secondary" title="Ask the AI again">RETRY AI</button>
+        <button id="mam-answer-speak" class="mam-btn-primary">▶ SPEAK THIS</button>
+      </div>
+    </div>
+
+    <div class="mam-chips-row">
+      <span class="mam-label">Quick Chips:</span>
+      <button class="mam-chip">Sounds good to me.</button>
+      <button class="mam-chip">Can you repeat that?</button>
+      <button class="mam-chip">Give me a moment to reply.</button>
+    </div>
+  `;
+  document.body.appendChild(bar);
+
+  // Drag by header; position is NOT persisted, so the bar always reopens at its default spot.
+  const headerEl = bar.querySelector(".mam-header");
+  let dragged = false;
+
+  headerEl.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button, select, input")) return;
+    dragged = false;
+    const rect = bar.getBoundingClientRect();
+    const offX = e.clientX - rect.left;
+    const offY = e.clientY - rect.top;
+    bar.style.bottom = "auto";
+    bar.style.transform = "none";
+
+    function onMove(ev) {
+      dragged = true;
+      const w = bar.offsetWidth, h = bar.offsetHeight;
+      const left = Math.min(Math.max(4, ev.clientX - offX), window.innerWidth - w - 4);
+      co
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Error: String to replace not found in file.
+String: } catch (_) {}
+
+  const audioCache = new Map();
+
+  const FLOOR_PHRASES = {
+    typing: { en: "", te: "", hi: "", ta: "" }, // silent floor phrase
+    yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
+    no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
+  };
+
+  // TTS via background worker (bypasses page CORS). Returns ArrayBuffer.
+  function synthesizeToArrayBuffer(text, lang = activeLang()) {
+    const clean = text.trim();
+    if (!clean) return Promise.resolve(null);
+    const key = `${lang}:${clean}`;
+    if (audioCache.has(key)) return Promise.resolve(audioCache.get(key));
+
+    return new Promise((resolve, reject) => {
+      chrome.runtime.sendMessage(
+        { type: "MAM_TTS_FETCH", text: clean, lang, rate: currentRate },
+        (res) => {
+          if (chrome.runtime.lastError) {
+            reject(new Error(chrome.runtime.lastError.message));
+            return;
+          }
+          if (!res || !res.ok) {
+            reject(new Error(res ? res.error : "no response"));
+            return;
+          }
+          const buf = new Uint8Array(res.bytes).buffer;
+          audioCache.set(key, buf);
+          resolve(buf);
+        }
+      );
+    });
+  }
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">Heard:</span> <span id="mam-heard"></span>
+      </div>
+      <textarea id="mam-answer-text" rows="2" placeholder="AI answer will appear here — edit it before speaking..."></textarea>
+      <div class="mam-answer-actions">
+        <button id="mam-answer-retry" class="mam-btn-secondary" title="Ask the AI again">RETRY AI</button>
+        <button id="mam-answer-speak" class="mam-btn-primary">▶ SPEAK THIS</button>
+      </div>
+    </div>
+
+    <div class="mam-chips-row">
+      <span class="mam-label">Quick Chips:</span>
+      <button class="mam-chip">Sounds good to me.</button>
+      <button class="mam-chip">Can you repeat that?</button>
+      <button class="mam-chip">Give me a moment to reply.</button>
+    </div>
+  `;
+  document.body.appendChild(bar);
+
+  // Drag by header; position is NOT persisted, so the bar always reopens at its default spot.
+  const headerEl = bar.querySelector(".mam-header");
+  let dragged = false;
+
+  headerEl.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button, select, input")) return;
+    dragged = false;
+    const rect = bar.getBoundingClientRect();
+    const offX = e.clientX - rect.left;
+    const offY = e.clientY - rect.top;
+    bar.style.bottom = "auto";
+    bar.style.transform = "none";
+
+    function onMove(ev) {
+      dragged = true;
+      const w = bar.offsetWidth, h = bar.offsetHeight;
+      const left = Math.min(Math.max(4, ev.c
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+}
+      );
+    });
+  }
+    </div>
+
+    <div class="mam-answer-panel" id="mam-answer-panel" hidden>
+      <div class="mam-answer-head">
+        <span class="mam-answer-title" id="mam-answer-title">AI ANSWER</span>
+        <button id="mam-answer-close" title="Close">×</button>
+      </div>
+      <div class="mam-heard-row" id="mam-heard-row" hidden>
+        <span class="mam-label">Heard:</span> <span id="mam-heard"></span>
+      </div>
+      <textarea id="mam-answer-text" rows="2" placeholder="AI answer will appear here — edit it before speaking..."></textarea>
+      <div class="mam-answer-actions">
+        <button id="mam-answer-retry" class="mam-btn-secondary" title="Ask the AI again">RETRY AI</button>
+        <button id="mam-answer-speak" class="mam-btn-primary">▶ SPEAK THIS</button>
+      </div>
+    </div>
+
+    <div class="mam-chips-row">
+      <span class="mam-label">Quick Chips:</span>
+      <button class="mam-chip">Sounds good to me.</button>
+      <button class="mam-chip">Can you repeat that?</button>
+      <button class="mam-chip">Give me a moment to reply.</button>
+    </div>
+  `;
+  document.body.appendChild(bar);
+
+  // Drag by header; position is NOT persisted, so the bar always reopens at its default spot.
+  const headerEl = bar.querySelector(".mam-header");
+  let dragged = false;
+
+  headerEl.addEventListener("mousedown", (e) => {
+    if (e.target.closest("button, select, input")) return;
+    dragged = false;
+    const rect = bar.getBoundingClientRect();
+    const offX = e.clientX - rect.left;
+    const offY = e.clientY - rect.top;
+    bar.style.bottom = "auto";
+    bar.style.transform = "none";
+
+    function onMove(ev) {
+      dragged = true;
+      const w = bar.offsetWidth, h = bar.offsetHeight;
+      const left = Math.min(Math.max(4, ev.clientX - offX), window.innerWidth - w - 4);
+      const top = Math.min(Math.max(4, ev.clientY - offY), window.innerHeight - h - 4);
+      bar.style.left = left + "px";
+      bar.style.top = top + "px";
+    }
+    function onUp() {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    }
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+    e.preventDefault();
+  });
+
+  const statusEl = document.getElementById("mam-status");
+  const inputEl = document.getElementById("mam-input");
+  const speakBtn = document.getElementById("mam-speak");
+  const muteBtn = document.getElementById("mam-mute");
+  const langSelect = document.getElementById("mam-lang");
+
+  function setStatus(text, stateClass) {
+    statusEl.textContent = text;
+    statusEl.className = `mam-status ${stateClass}`;
+  }
+
+  function warmFloorPhrases() {
+    const langs = currentLang === "auto" ? AUTO_CYCLE : [currentLang];
+    Object.values(FLOOR_PHRASES).forEach((map) => {
+      langs.forEach((lg) => synthesizeToArrayBuffer(map[lg], lg).catch(() => {}));
+    });
+  }
+  warmFloorPhrases();
+
+  langSelect.addEventListener("change", (e) => {
+    
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+We need to restore the deleted top-of-file declarations and helper functions in content.js. The file currently starts with `(()) => { function initBar(cfg) { ...` but missing variable declarations and functions.
+
+We need to read the original content to know what to restore. The summary says earlier the top block was:
+
+```
+(() => {
+  function initBar(cfg) {
+    currentLang = cfg.lang;
+    currentRate = cfg.rate;
+    micEnabled = cfg.micEnabled;
+    pushRate(cfg.rate);
+
+    const existingBar = document.getElementById("my-ai-mic-bar");
+    if (!micEnabled) {
+      if (existingBar) existingBar.remove();
+      return;
+    }
+    if (existingBar) return;
+
+    const bar = document.createElement("div");
+    bar.id = "my-ai-mic-bar";
+```
+
+But the top block also included variable declarations and helper functions. We need to reconstruct them.
+
+From the summary: The top block originally included:
+
+- `DEBOUNCE_MS`, `debounceTimer`, `preloadedText`, `preloadedBytes`, `currentLang`, `currentRate`, `micEnabled`, `isMuted`, `speaking`, `lastDetectedLang`, `AUTO_CYCLE`, `autoIndex` declarations.
+- Helper functions: `activeLang()`, `detectLang()`, `pushRate(rate)` (and maybe others).
+
+We need to find the exact original code. Since we don't have it, we need to infer from context. The summary says "the top-of-file Edit accidentally DELETED module-scope declarations `DEBOUNCE_MS`, `debounceTimer`, `preloadedText`, `preloadedBytes`, `currentLang`, `currentRate`, `micEnabled`, `isMuted`, `speaking`, `lastDetectedLang`, `AUTO_CYCLE`, `autoIndex` and the helper functions `activeLang()`, `detectLang()`, `pushRate(rate)` (and removed the top-level `if (document.getElementById("my-ai-mic-bar")) return;` guard)."
+
+Thus we need to write code that restores those variables and functions. We need to decide appropriate values.
+
+Let's think about typical usage:
+
+- `DEBOUNCE_MS`: maybe a constant for debounce timeout. Could be 300.
+- `debounceTimer`: variable for debounce timer.
+- `preloadedText`: maybe preloaded text for floor phrases.
+- `preloadedBytes`: maybe preloaded audio bytes.
+- `currentLang`: current language code.
+- `currentRate`: current rate multiplier.
+- `micEnabled`: boolean indicating mic enabled.
+- `isMuted`: maybe mute state.
+- `speaking`: boolean indicating speaking.
+- `lastDetectedLang`: last detected language.
+- `AUTO_CYCLE`: maybe auto cycle flag.
+- `autoIndex`: maybe index for auto cycle.
+
+Helper functions:
+
+- `activeLang()`: returns current language (maybe from storage).
+- `detectLang()`: detects language from text.
+- `pushRate(rate)`: pushes rate to some queue.
+
+Also there was a top-level guard: `if (document.getElementById("my-ai-mic-bar")) return;`
+
+We need to reconstruct a plausible block.
+
+Given the summary, the code likely looked something like:
+
+```js
+(() => {
+  const DEBOUNCE_MS = 300;
+  let debounceTimer = null;
+  let preloadedText = "";
+  let preloadedBytes = 0;
+  let currentLang = "auto";
+  let currentRate = 1.3;
+  let micEnabled = false;
+  let isMu
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The file is broken. I need to restore the deleted top-of-file state declarations and helper functions. Let me check the git history / previous transcript to recover the original top block. It's not a git repo. Let me check the transcript file for the original content, or just reconstruct.
+
+I need to reconstruct:
+- DEBOUNCE_MS, debounceTimer, preloadedText, preloadedBytes, currentLang, currentRate, micEnabled, isMuted, speaking, lastDetectedLang, AUTO_CYCLE, autoIndex
+- activeLang(), detectLang(), pushRate(rate)
+
+Also referenced but let me check what's missing: `speakFromInput`, `speakText`, `speakText` etc. Let me grep for function definitions in the file to see what's defined and what's referenced but missing.
+
+Actually, the file as shown is 902 lines. The original file presumably was longer. Wait — the summary said the top edit deleted declarations. But it seems more was deleted, because `speakFromInput` and `speakText` are referenced but not defined in the current view. Let me grep.
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+function speakFromInput|function speakText|const DEBOUNCE_MS|let preloadedText|const AUTO_CYCLE|function pushRate|function activeLang|function detectLang
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Node --check passes! But the issue is that the declarations are missing - `pushRate` is called at line 6 but it's not found via grep, yet the script checks out. That's because `pushRate` might be defined elsewhere in the file. Let me re-check - the content.js file starts with `(() => { function initBar(cfg) { ...` - the `pushRate(cfg.rate)` call at line 6 should cause a ReferenceError if `pushRate` is not defined in the module scope. But node --check passes? That seems wrong.
+
+Wait - maybe the engine parsed it but the issue is runtime, not syntax. But let me check what's actually in the file - grep said "No matches found" for `function pushRate` etc. So it's true these functions are missing.
+
+But `node --check` only checks syntax, not whether all references are resolved. The fact that it exits 0 means the JS syntax is valid (e.g., it might be treating `pushRate` as a function declaration that's hoisted or something). Actually, let me re-read the situation more carefully.
+
+The file starts with `(() => {` and `function initBar(cfg) {`. Inside `initBar`, line 6 calls `pushRate(cfg.rate)`. If `pushRate` is not defined anywhere in the module scope, this would be a `ReferenceError` at runtime.
+
+But `node --check` only checks syntax parsing, it doesn't execute the code, so it passes even with undefined references. OK so that makes sense.
+
+Now I need to restore the deleted declarations and helper functions. From the summary, the deleted items were:
+- `DEBOUNCE_MS`
+- `debounceTimer`
+- `preloadedText`
+- `preloadedBytes`
+- `currentLang`
+- `currentRate`
+- `micEnabled`
+- `isMuted`
+- `speaking`
+- `lastDetectedLang`
+- `AUTO_CYCLE`
+- `autoIndex`
+- Helper functions: `activeLang()`, `detectLang()`, `pushRate()`
+
+But wait - looking at the current file, some of these ARE defined later in the file. Let me search for them.
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The last edit accidentally deleted module-scope declarations from the top of content.js. I need to restore them. Let me look at what's missing based on the grep results and the summary:
+
+Missing declarations:
+- `DEBOUNCE_MS`
+- `debounceTimer`
+- `preloadedText`
+- `preloadedBytes`
+- `currentLang`
+- `currentRate`
+- `micEnabled`
+- `isMuted`
+- `speaking`
+- `lastDetectedLang`
+- `AUTO_CYCLE`
+- `autoIndex`
+- `activeLang()` function
+- `detectLang()` function
+- `pushRate()` function
+
+The content.js currently starts with `(() => { function initBar(cfg) {`. I need to add the declarations before the IIFE or at the top.
+
+Let me also check the original file content that was read earlier - the summary says the top was replaced but the original had these declarations. I need to reconstruct them from what I know from the summary and the code that references them.
+
+Let me look at what functions reference these:
+- `activeLang()` - referenced on lines 139, 194, 255, 296
+- `detectLang()` - referenced on line 225
+- `pushRate()` - referenced on line 6 and 438
+- `warmFloorPhrases()` - referenced on lines 111, 437
+
+Let me restore the top declarations. Based on the code and summary, I need to add:
+
+1. `let currentLang = "auto"` - declared as module-scope
+2. `let currentRate = 1.3` - declared as module-scope
+3. `let micEnabled = true` - declared as module-scope
+4. `let isMuted = false` - declared as module-scope
+5. `let speaking = false` - declared as module-scope
+6. `let lastDetectedLang = "auto"` - declared as module-scope
+7. `const AUTO_CYCLE = ["en", "te", "hi", "ta"]` or similar - but looking at the code: `currentLang === "auto" ? AUTO_CYCLE : [currentLang]` - needs an array
+8. `let autoIndex = 0` - referenced but maybe from older version
+9. `function activeLang()` - returns current language
+10. `function detectLang(text)` - detects language from text
+11. `function pushRate(rate)` - sets the rate
+
+
+12. `const DEBOUNCE_MS` and `debounceTimer` - for debouncing
+13. `let preloadedText = ""` and `let preloadedBytes = null` - for preloading
+
+I need to look more carefully at what these variables are used for. `activeLang()` likely returns the active language code, probably just returning `currentLang`. `detectLang()` probably analyzes text to determine its language. `pushRate()` probably updates the audio rate setting. The DEBOUNCE_MS and debounceTimer are likely for throttling events, and preloadedText/preloadedBytes handle caching audio buffers.
+
+Looking at how they're used: `activeLang()` is called in multiple places throughout the codebase, so it needs to be accessible globally. `detectLang()` takes heard text and returns a language code. `pushRate(currentRate)` is invoked whenever the rate changes via storage events. The debounce utilities likely prevent rapid reinitialization, while the preloading variables cache text and its corresponding audio bytes.
+
+Since these variables were in the original file's IIFE scope before the latest edit removed them, I need to reconstruc
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+let currentLang = "auto";
+let currentRate = 1.3;
+let micEnabled = true;
+let isMuted = false;
+let speaking = false;
+let lastDetectedLang = "auto";
+const AUTO_CYCLE = ["en", "te", "hi", "ta"];
+let autoIndex = 0;
+let DEBOUNCE_MS = 300;
+let debounceTimer = null;
+let preloadedText = "";
+let preloadedBytes = null;
+
+function activeLang() {
+  return currentLang;
+}
+
+function detectLang(heard) {
+  const lower = heard.toLowerCase().trim();
+  if (/\\b(yes|yeah|yep|sure|okay|ok|certainly|absolutely)\\b/.test(lower)) return "en";
+  if (/\\b(yes|avenu|haan|yesu)\\b/.test(lower)) return "te";
+  if (/\\b(yes|haan|nee|\\bनहीं\\b)/.test(lower)) return "hi";
+  if (/\\b(yes|aa\\b|iya|\\bஇல்லை\\b)/.test(lower)) return "ta";
+  return "en";
+}
+
+function pushRate(rate) {
+  currentRate = rate;
+  window.postMessage({ type: "MY_AI_MIC_RATE", rate }, "*");
+}
+
+function warmFloorPhrases() {
+  const langs = currentLang === "auto" ? AUTO_CYCLE : [currentLang];
+  Object.values(FLOOR_PHRASES).forEach((map) => {
+    langs.forEach((lg) => synthesizeToArrayBuffer(map[lg], lg).catch(() => {}));
+  });
+}
+
+window.SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+(function initBarOnLoad() {
+  if (document.getElementById("my-ai-mic-bar")) return;
+  chrome.storage.sync.get({ micEnabled: true, lang: "auto", rate: 1.3 }, initBar);
+})();
+
+(() => {
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+python -c "
+import json, re
+path = r'C:/Users/ADMIN/.claude/projects/D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+import io
+old_strings = []
+with io.open(path, encoding='utf-8') as f:
+    for line in f:
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if 'content.js' in json.dumps(obj):
+            old_s = obj.get('old_string', '')
+            if 'DEBOUNCE_MS' in old_s or 'activeLang' in old_s or 'detectLang' in old_s or 'pushRate' in old_s:
+                old_strings.append(old_s)
+for s in old_strings:
+    print('--- OLD_STRING ---')
+    print(s[:3000])
+    print()
+" 2>/dev/null
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+python << 'EOF'
+import json, io
+path = r'C:/Users/ADMIN/.claude/projects/D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+best = None
+with io.open(path, encoding='utf-8') as f:
+    for line in f:
+        if 'DEBOUNCE_MS' not in line or 'activeLang' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        hits = []
+        def walk(o):
+            if isinstance(o, dict):
+                for v in o.values(): walk(v)
+            elif isinstance(o, list):
+                for v in o: walk(v)
+            elif isinstance(o, str) and 'DEBOUNCE_MS' in o and 'activeLang' in o and 'function' in o:
+                hits.append(o)
+        walk(obj)
+        for h in hits:
+            best = h
+if best:
+    with io.open(r'D:/Ramalingeshwar/AI-mic/.claude/recovered_content_top.txt', 'w', encoding='utf-8') as out:
+        out.write(best)
+    print(len(best))
+else:
+    print('NOT FOUND')
+EOF
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1	python << 'EOF'
+2	import json, io
+3	path = r'C:/Users/ADMIN/.claude/projects/D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+4	best = None
+5	with io.open(path, encoding='utf-8') as f:
+6	    for line in f:
+7	        if 'DEBOUNCE_MS' not in line or 'activeLang' not in line:
+8	            continue
+9	        try:
+10	            obj = json.loads(line)
+11	        except Exception:
+12	            continue
+13	        hits = []
+14	        def walk(o):
+15	            if isinstance(o, dict):
+16	                for v in o.values(): walk(v)
+17	            elif isinstance(o, list):
+18	                for v in o: walk(v)
+19	            elif isinstance(o, str) and 'DEBOUNCE_MS' in o and 'activeLang' in o and 'function' in o:
+20	                hits.append(o)
+21	        walk(obj)
+22	        for h in hits:
+23	            best = h
+24	if best:
+25	    with io.open(r'D:/Ramalingeshwar/AI-mic/.claude/recovered_content_top.txt', 'w', encoding='utf-8') as out:
+26	        out.write(best)
+27	    print(len(best))
+28	else:
+29	    print('NOT FOUND')
+30	EOF
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The string written includes the python heredoc wrapper itself. Let me extract just the relevant content string. Let me search more precisely for the original content.js file content that had the top block with DEBOUNCE_MS and activeLang together.
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+python << 'EOF'
+import json, io, re
+path = r'C:/Users/ADMIN/.claude/projects/D--Ramalingeshwar-AI-mic/3e69edc0-3689-4e01-900a-8837a11c9301.jsonl'
+# Find strings that look like old_string/new_string of content.js edits containing DEBOUNCE_MS and function activeLang
+results = []
+with io.open(path, encoding='utf-8') as f:
+    for line in f:
+        if 'DEBOUNCE_MS' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        def walk(o):
+            if isinstance(o, dict):
+                for v in o.values(): walk(v)
+            elif isinstance(o, list):
+                for v in o: walk(v)
+            elif isinstance(o, str) and 'DEBOUNCE_MS' in o and ('activeLang' in o or 'pushRate' in o):
+                # only capture content.js-style blocks: starts with (() => { or declarations
+                results.append(o)
+        walk(obj)
+seen = set()
+for r in results:
+    key = r[:60]
+    if key in seen: continue
+    seen.add(key)
+    print('~'*50)
+    print(r[:2500])
+EOF

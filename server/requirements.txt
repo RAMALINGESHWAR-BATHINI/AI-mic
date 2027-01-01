@@ -1,0 +1,6 @@
+piper-tts
+fastapi
+uvicorn
+numpy
+scipy
+python-multipart
