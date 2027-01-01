@@ -4,7 +4,7 @@ System-wide, zero-lag voice layer for non-speaking and speech-impaired people to
 
 ## What it is
 
-A floating, always-on-top high-contrast AAC bar that speaks what you type, plus floor-control phrases (Typing… / Mistake–Retry / Yes / No / Mute), into a system virtual microphone locked to 48 kHz PCM. Ships in three parts:
+A floating, always-on-top high-contrast AAC bar that speaks what you type, plus floor-control phrases (Mistake–Retry / Yes / No / Mute), into a system virtual microphone locked to 48 kHz PCM. Ships in three parts:
 
 | Part | Where | What it does |
 |---|---|---|
@@ -22,7 +22,7 @@ A floating, always-on-top high-contrast AAC bar that speaks what you type, plus 
 
 1. Edge → `edge://extensions` → enable **Developer mode** → **Load unpacked** → pick `my-ai-mic-extension/`.
 2. Open any Google Meet / Teams / Discord call. The dark AAC bar appears — drag it anywhere.
-3. Type → **Speak** speaks in the free default voice (English/Telugu/Hindi/Tamil). Alt+1–4 fire floor phrases; chips give instant replies.
+3. Type → **Speak** speaks in the free default voice (English/Telugu/Hindi/Tamil). Alt+2–4 fire floor phrases; chips give instant replies.
 
 ### 2. Desktop bar (optional)
 
@@ -109,7 +109,6 @@ ai_mic/bar.py      # AacBar Tkinter floating bar + HotkeyManager (RegisterHotKey
 |---|---|
 | Type box | Debounced (~300 ms) pre-render to PCM |
 | Speak / `Ctrl+Enter` | Speak pre-loaded typed text (`P_TYPED_SPEECH`) |
-| Typing… / `F8` | "Typing… please wait." floor phrase |
 | Mistake / Retry / `F9` | "Sorry, wrong word — one second." |
 | Yes / `F10` | "Yes." |
 | No / `F11` | "No." |
@@ -122,7 +121,6 @@ Priority order (highest → lowest): `P_FLOOR` > `P_TYPED_SPEECH` > `P_REPLY_DRA
 
 | Key | Action |
 |---|---|
-| Alt+1 | "Hold on, I am typing" (floor) |
 | Alt+2 | Listen to the call → AI drafts an answer → edit → Speak to approve |
 | Alt+3 / Alt+4 | Yes / No |
 | Escape | Stop speaking / mute |

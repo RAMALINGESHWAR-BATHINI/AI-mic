@@ -94,23 +94,23 @@ ws_bridge = WSBridge()
 
 
 def scan_voices() -> dict[str, PiperVoice]:
-    """(Re)load every .onnx/.onnx.json pair found in voices/."""
+    """Load any new .onnx/.onnx.json pairs found in voices/ (incremental scan)."""
     with _lock:
-        loaded: dict[str, PiperVoice] = {}
         if VOICES_DIR.is_dir():
             for onnx in sorted(VOICES_DIR.glob("*.onnx")):
+                name = onnx.stem
+                # Skip already loaded voices
+                if name in _voices:
+                    continue
                 cfg = onnx.with_suffix(".onnx.json")
                 if not cfg.exists():
                     log.warning("skipping %s — no matching .onnx.json", onnx.name)
                     continue
-                name = onnx.stem
                 try:
-                    loaded[name] = PiperVoice.load(str(onnx))
+                    _voices[name] = PiperVoice.load(str(onnx))
                     log.info("loaded voice: %s", name)
                 except Exception:
                     log.exception("failed to load voice %s", onnx.name)
-        _voices.clear()
-        _voices.update(loaded)
     return _voices
 
 
@@ -144,8 +144,15 @@ def _startup() -> None:
         )
 
 
+@app.get("/health")
+def health():
+    return {"status": "ok", "voices_loaded": len(_voices)}
+
+
 @app.get("/voices")
 def list_voices():
+    # Auto-rescan to pick up any newly added model files
+    scan_voices()
     return {"voices": sorted(_voices.keys())}
 
 
@@ -164,9 +171,15 @@ def tts(voice: str, text: str):
 
     chunks: list[np.ndarray] = []
     try:
-        for chunk in pv.synthesize_stream_raw(text):
-            arr = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32767.0
-            chunks.append(arr)
+        for chunk in pv.synthesize(text):
+            if hasattr(chunk, 'audio_int16_array'):
+                chunks.append(chunk.audio_int16_array.astype(np.float32) / 32767.0)
+            elif hasattr(chunk, 'audio_float_array'):
+                chunks.append(chunk.audio_float_array)
+            else:
+                # fallback for raw bytes
+                arr = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32767.0
+                chunks.append(arr)
     except Exception:
         log.exception("synthesis failed for voice=%s", name)
         raise HTTPException(status_code=500, detail="synthesis failed")

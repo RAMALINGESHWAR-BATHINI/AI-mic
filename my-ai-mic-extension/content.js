@@ -31,7 +31,6 @@
   }
 
   const FLOOR_PHRASES = {
-    typing: { en: "", te: "", hi: "", ta: "" },
     yes: { en: "Yes.", te: "అవును.", hi: "हाँ।", ta: "ஆம்." },
     no: { en: "No.", te: "కాదు.", hi: "नहीं।", ta: "இல்லை." },
   };
@@ -73,98 +72,6 @@
     });
   }
 
-  // ======================================================================
-  // FULL-SCREEN STEALTH BRIDGE — WebSocket to native cloaked overlay
-  // ======================================================================
-  let stealthWs = null;
-  let stealthConnected = false;
-
-  function connectStealthBridge() {
-    if (stealthWs && stealthWs.readyState === WebSocket.OPEN) return;
-    stealthWs = new WebSocket("ws://127.0.0.1:5000/ws");
-    stealthWs.onopen = () => {
-      stealthConnected = true;
-      stealthWs.send(JSON.stringify({ type: "register", role: "extension" }));
-      updateStealthButton(true);
-    };
-    stealthWs.onmessage = (e) => handleStealthMessage(JSON.parse(e.data));
-    stealthWs.onclose = () => {
-      stealthConnected = false;
-      stealthWs = null;
-      updateStealthButton(false);
-      // Auto-reconnect after 2s
-      setTimeout(connectStealthBridge, 2000);
-    };
-    stealthWs.onerror = () => {};
-  }
-
-  function disconnectStealthBridge() {
-    if (stealthWs) {
-      stealthWs.close();
-      stealthWs = null;
-    }
-    stealthConnected = false;
-    updateStealthButton(false);
-  }
-
-  function sendToStealth(msg) {
-    if (stealthWs && stealthWs.readyState === WebSocket.OPEN) {
-      stealthWs.send(JSON.stringify(msg));
-    }
-  }
-
-  function handleStealthMessage(msg) {
-    switch (msg.type) {
-      case "floor":
-        // Bridge floor phrase from native bar to TTS
-        if (FLOOR_PHRASES[msg.key]) {
-          const lg = activeLang();
-          speakText(FLOOR_PHRASES[msg.key][lg], true);
-        }
-        break;
-      case "chip":
-        // Bridge quick chip from native bar to TTS
-        speakText(msg.text, false);
-        break;
-      case "speak":
-        // Bridge typed text from native bar to TTS
-        speakText(msg.text, true);
-        break;
-      case "mute":
-        // Bridge mute toggle from native bar
-        toggleMute();
-        break;
-    }
-  }
-
-  function updateStealthButton(active) {
-    const btn = document.getElementById("mam-stealth");
-    if (!btn) return;
-    if (active) {
-      btn.classList.add("active");
-      btn.textContent = "SHOW";
-      btn.title = "Show bar and disable stealth overlay";
-    } else {
-      btn.classList.remove("active");
-      btn.textContent = "HIDE";
-      btn.title = "Hide bar and use native stealth overlay";
-    }
-  }
-
-  function toggleStealth() {
-    if (stealthConnected) {
-      disconnectStealthBridge();
-      // Show DOM bar when stealth mode deactivates
-      const bar = document.getElementById("my-ai-mic-bar");
-      if (bar) bar.style.display = "";
-    } else {
-      // Hide DOM bar when stealth mode activates
-      const bar = document.getElementById("my-ai-mic-bar");
-      if (bar) bar.style.display = "none";
-      connectStealthBridge();
-    }
-  }
-
   // ---------- BAR CREATION / REMOVAL ----------
   function initBar(cfg) {
     if (cfg !== undefined) {
@@ -197,7 +104,6 @@
             <option value="ta">தமிழ் (TA)</option>
           </select>
           <button id="mam-mute" class="mam-btn-danger">MUTE (Esc)</button>
-          <button id="mam-stealth" class="mam-btn-stealth" title="Hide bar and use native stealth overlay">HIDE</button>
           <button id="mam-collapse" title="Minimize bar">—</button>
           <button id="mam-close" title="Close bar">×</button>
         </div>
@@ -209,7 +115,6 @@
       </div>
 
       <div class="mam-floor-row">
-        <button class="mam-floor" data-key="typing">Alt+1: Typing...</button>
         <button class="mam-floor mam-floor-ai" data-key="listen" id="mam-listen-btn">Alt+2: Listen & AI Answer</button>
         <button class="mam-floor" data-key="yes">Alt+3: Yes</button>
         <button class="mam-floor" data-key="no">Alt+4: No</button>
@@ -261,9 +166,6 @@
       bar.remove();
     });
 
-    // --- Stealth button: toggles native cloaked overlay ---
-    const stealthBtn = document.getElementById("mam-stealth");
-    stealthBtn.addEventListener("click", toggleStealth);
 
     // --- Minimize ---
     document.getElementById("mam-collapse").addEventListener("click", () => {
@@ -526,10 +428,10 @@
 
     // --- Keyboard shortcuts ---
     window.addEventListener("keydown", (e) => {
-      if (e.altKey && ["1", "2", "3", "4"].includes(e.key)) {
+      if (e.altKey && ["2", "3", "4"].includes(e.key)) {
         e.preventDefault();
         if (e.key === "2") { startListenFlow(); return; }
-        const map = { "1": "typing", "3": "yes", "4": "no" };
+        const map = { "3": "yes", "4": "no" };
         const lg = activeLang();
         speakText(FLOOR_PHRASES[map[e.key]][lg], true);
       } else if (e.key === "Escape") {
@@ -980,25 +882,31 @@
           return;
         }
 
-        const formData = new FormData();
-        for (const f of files) {
-          formData.append("files", f);
-        }
+        // Serialize files for chrome.runtime.sendMessage (FormData doesn't serialize)
+        const fileData = await Promise.all(files.map(async (f) => ({
+          name: f.name,
+          type: f.type,
+          data: await f.arrayBuffer()
+        })));
 
         try {
           status.textContent = "Uploading model...";
-          const resp = await fetch("http://127.0.0.1:5000/upload-model", {
-            method: "POST",
-            body: formData,
-          });
-          const result = await resp.json();
-          if (resp.ok) {
-            status.textContent = `✅ ${result.message} — click ↻ to refresh voice list`;
-            console.log("[MyAI Mic] Model upload result:", result);
-          } else {
-            status.textContent = "Upload failed: " + (result.detail || "Unknown error");
-            console.error("[MyAI Mic] Model upload failed:", result);
-          }
+          // Send via background script to bypass mixed-content block on HTTPS pages
+          chrome.runtime.sendMessage(
+            { type: "MAM_UPLOAD_MODEL", files: fileData },
+            (res) => {
+              if (chrome.runtime.lastError || !res || !res.ok) {
+                const errMsg = res?.error || chrome.runtime.lastError?.message || "Upload failed";
+                status.textContent = "❌ " + errMsg;
+                console.error("[MyAI Mic] Model upload failed:", errMsg);
+                return;
+              }
+              status.textContent = `✅ ${res.message} — voice list updated`;
+              console.log("[MyAI Mic] Model upload result:", res);
+              // Auto-refresh the voice list after successful upload
+              refreshVoiceList();
+            }
+          );
         } catch (err) {
           console.error("[MyAI Mic] Model upload error:", err);
           status.textContent = "Upload error: " + err.message + " (is server running?)";
@@ -1026,6 +934,11 @@
         <div id="mam-voice-status" class="mam-voice-status ok">● FREE BUILT-IN VOICE (Google TTS)</div>
         <div class="mam-vb-hint">Trained voices come from the local Piper server on
         127.0.0.1:5000 — start it with <b>server/piper_local_server.py</b>.</div>
+
+        <!-- Upload trained model directly here -->
+        <div class="mam-vb-label" style="margin-top: 12px;">UPLOAD TRAINED MODEL (.onnx + .onnx.json)</div>
+        <input type="file" id="mam-vb-model-upload" multiple accept=".onnx,.json" style="width: 100%;" />
+        <div class="mam-vb-hint">Select both .onnx and .onnx.json files together. They'll be copied to the local server's voices folder.</div>
       </div>
 
       <div class="mam-vb-section">
@@ -1051,13 +964,7 @@
       </div>
 
       <div class="mam-vb-section">
-        <div class="mam-vb-label">3 · UPLOAD TRAINED MODEL (.onnx + .onnx.json)</div>
-        <input type="file" id="mam-vb-model-upload" multiple accept=".onnx,.json" />
-        <div class="mam-vb-hint">Select both .onnx and .onnx.json files together. They'll be copied to the local server's voices folder.</div>
-      </div>
-
-      <div class="mam-vb-section">
-        <div class="mam-vb-label">4 · TRAIN ON GOOGLE COLAB (free T4 GPU)</div>
+        <div class="mam-vb-label">3 · TRAIN ON GOOGLE COLAB (free T4 GPU)</div>
         <div class="mam-vb-row">
           <button id="mam-vb-train" class="mam-btn-primary" disabled>🚀 TRAIN MY VOICE ON COLAB</button>
         </div>

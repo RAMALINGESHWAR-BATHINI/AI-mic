@@ -42,7 +42,6 @@ To switch voices, edit one line in `background.js`:
 |---|---|
 | Speak typed text | Enter or SPEAK button |
 | Pre-render while typing | automatic, 300 ms debounce |
-| Typing… ("Hold on, I am typing") | Alt+1 or button |
 | Listen to call → AI answer → edit → Speak | Alt+2 or the purple **Listen & AI Answer** button |
 | Yes / No | Alt+3 / Alt+4 or buttons |
 | Stop current audio | Esc |

@@ -140,26 +140,6 @@
   color: #ffffff;
 }
 
-.mam-btn-stealth {
-  background: #1e3a5f;
-  color: #fff;
-  border: 1px solid #3a6b9e;
-  border-radius: 8px;
-  padding: 5px 12px;
-  font-size: 12px;
-  font-weight: 700;
-  cursor: pointer;
-  transition: background 0.15s, border-color 0.15s, filter 0.15s;
-}
-.mam-btn-stealth:hover:not(:disabled) {
-  filter: brightness(1.15);
-}
-.mam-btn-stealth.active {
-  background: #0d7377;
-  border-color: #14a3a8;
-  color: #fff;
-}
-
 /* ---------- input ---------- */
 .mam-input-row {
   display: flex;

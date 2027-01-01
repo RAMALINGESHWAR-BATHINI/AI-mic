@@ -14,6 +14,9 @@ const LOCAL_TTS_URL = (voice, text) =>
     voice
   )}&text=${encodeURIComponent(text)}`;
 
+const LOCAL_UPLOAD_URL = "http://127.0.0.1:5000/upload-model";
+const LOCAL_HEALTH_URL = "http://127.0.0.1:5000/health";
+
 const AI_URL = "https://gen.pollinations.ai/v1/chat/completions";
 
 function sysPrompt(lang) {
@@ -86,6 +89,31 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: true, voices: Array.isArray(data.voices) ? data.voices : [] });
       } catch (err) {
         sendResponse({ ok: false, voices: [] });
+      }
+    })();
+    return true;
+  }
+
+  if (msg?.type === "MAM_UPLOAD_MODEL") {
+    (async () => {
+      try {
+        // Reconstruct FormData from serialized file data
+        const formData = new FormData();
+        for (const f of msg.files || []) {
+          formData.append("files", new Blob([f.data], { type: f.type }), f.name);
+        }
+        const res = await fetch(LOCAL_UPLOAD_URL, {
+          method: "POST",
+          body: formData,
+        });
+        const result = await res.json();
+        if (res.ok) {
+          sendResponse({ ok: true, ...result });
+        } else {
+          sendResponse({ ok: false, error: result.detail || "Upload failed" });
+        }
+      } catch (err) {
+        sendResponse({ ok: false, error: String(err) });
       }
     })();
     return true;
